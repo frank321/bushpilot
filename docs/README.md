@@ -44,5 +44,5 @@ read the status banner before trusting any path or script name in them.
 | File | Purpose |
 |---|---|
 | [build_release.sh](build_release.sh) | Builds the end-user `bushpilot.zip` bundle (runtime files only, no internal docs). Run automatically by `.github/workflows/release.yml` on a `v*` tag. |
-| [index.html](index.html) | The GitHub Pages landing site. |
+| [index.html](index.html), [guide.html](guide.html), [architecture.html](architecture.html), [style.css](style.css), `assets/` | The static website hosted on Cloudflare Pages at [bushpilot.dev](https://bushpilot.dev). |
 | [release-README.md](release-README.md) | The standalone `README.md` that ships *inside* the zip. |

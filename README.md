@@ -1,6 +1,6 @@
 # Bushpilot
 
-**Charted routes through the chaotic LLM landscape.**
+**Charted routes through the chaotic LLM landscape.** · **[bushpilot.dev](https://bushpilot.dev)**
 
 *From "where do I start?" to running locally. Bushpilot has done the research, tested the models, and watches your memory so you can just fly.*
 
