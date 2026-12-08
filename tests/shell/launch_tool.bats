@@ -718,3 +718,104 @@ with open(sys.argv[1]) as f:
 assert st["recent"] == [{"providerID": "anthropic", "modelID": "claude-sonnet-4-6"}], st
 ' "$model_state"
 }
+
+@test "restore_opencode_model_state restores recent[0] on exit while preserving in-session model switches" {
+    source_launch_functions snapshot_opencode_model_state restore_opencode_model_state
+    local state_file="$HOME/.local/state/opencode/model.json"
+    local snapshot_file="$TEST_TMPDIR/opencode-model-state-backup.json"
+    mkdir -p "$(dirname "$state_file")"
+
+    # Case 1: User previously used amazon-bedrock; BushPilot prepended mlx-direct;
+    # on exit without switching models in OpenCode, previous recent list is restored
+    # while keeping any favorite/variant edits made during the session.
+    cat <<'EOF' > "$state_file"
+{
+  "recent": [
+    {"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}
+  ],
+  "favorite": [],
+  "variant": {}
+}
+EOF
+    call snapshot_opencode_model_state "$state_file" "$snapshot_file"
+    [ "$status" -eq 0 ]
+
+    cat <<'EOF' > "$state_file"
+{
+  "recent": [
+    {"providerID": "mlx-direct", "modelID": "mlx-community/gemma-4-26b-a4b-it-4bit"},
+    {"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}
+  ],
+  "favorite": [{"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}],
+  "variant": {"amazon-bedrock/us.anthropic.claude-sonnet-5": "high"}
+}
+EOF
+    # Overlapping snapshot call while mlx-direct is active preserves original backup.
+    call snapshot_opencode_model_state "$state_file" "$snapshot_file"
+    [ "$status" -eq 0 ]
+
+    call restore_opencode_model_state "$state_file" "$snapshot_file"
+    [ "$status" -eq 0 ]
+    [ ! -f "$snapshot_file" ]
+
+    python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    st = json.load(f)
+assert st["recent"] == [{"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}], st
+assert st["favorite"] == [{"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}], st
+assert st["variant"] == {"amazon-bedrock/us.anthropic.claude-sonnet-5": "high"}, st
+' "$state_file"
+
+    # Case 2: User switched to anthropic during the session; restore leaves their choice intact.
+    cat <<'EOF' > "$snapshot_file"
+{
+  "recent": [
+    {"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}
+  ],
+  "favorite": [],
+  "variant": {}
+}
+EOF
+    cat <<'EOF' > "$state_file"
+{
+  "recent": [
+    {"providerID": "anthropic", "modelID": "claude-opus-4-6"},
+    {"providerID": "mlx-direct", "modelID": "mlx-community/gemma-4-26b-a4b-it-4bit"}
+  ],
+  "favorite": [],
+  "variant": {}
+}
+EOF
+    call restore_opencode_model_state "$state_file" "$snapshot_file"
+    [ "$status" -eq 0 ]
+    [ ! -f "$snapshot_file" ]
+
+    python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    st = json.load(f)
+assert st["recent"][0] == {"providerID": "anthropic", "modelID": "claude-opus-4-6"}, st
+' "$state_file"
+
+    # Case 3: No snapshot file exists; leading mlx-direct entries are dropped.
+    cat <<'EOF' > "$state_file"
+{
+  "recent": [
+    {"providerID": "mlx-direct", "modelID": "mlx-community/gemma-4-26b-a4b-it-4bit"},
+    {"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}
+  ],
+  "favorite": [],
+  "variant": {}
+}
+EOF
+    call restore_opencode_model_state "$state_file" "$snapshot_file"
+    [ "$status" -eq 0 ]
+
+    python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    st = json.load(f)
+assert st["recent"] == [{"providerID": "amazon-bedrock", "modelID": "us.anthropic.claude-sonnet-5"}], st
+' "$state_file"
+}

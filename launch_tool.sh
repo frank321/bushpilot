@@ -1679,10 +1679,135 @@ PYEOF
     esac
 }
 
+# OpenCode v2 bare `opencode` reads its active model from ~/.local/state/opencode/model.json
+# recent[0] (and has no --model CLI flag). Snapshot model.json before BushPilot
+# prepends mlx-direct to recent[0], and restore the previous non-BushPilot recent
+# list on exit (while preserving any in-session model switch the user made in the TUI).
+snapshot_opencode_model_state() {
+    local state_file="$1"
+    local snapshot_file="$2"
+    [[ -f "$state_file" ]] || return 0
+    mkdir -p "$(dirname "$snapshot_file")"
+    local pyscript
+    pyscript="$(mktemp)"
+    cat <<'PYEOF' > "$pyscript"
+import json
+import os
+import shutil
+import sys
+
+state_path, snapshot_path = sys.argv[1], sys.argv[2]
+
+try:
+    with open(state_path) as f:
+        current = json.load(f)
+except (FileNotFoundError, json.JSONDecodeError, OSError):
+    sys.exit(0)
+
+if not isinstance(current, dict):
+    sys.exit(0)
+
+recent = current.get("recent")
+first = recent[0] if isinstance(recent, list) and recent else None
+if (
+    isinstance(first, dict)
+    and first.get("providerID") == "mlx-direct"
+    and os.path.isfile(snapshot_path)
+):
+    # Another BushPilot OpenCode session is already active (or exited abnormally before
+    # restoring); keep the original pre-BushPilot backup rather than overwriting it.
+    sys.exit(0)
+
+try:
+    tmp_path = f"{snapshot_path}.tmp.{os.getpid()}"
+    shutil.copyfile(state_path, tmp_path)
+    os.replace(tmp_path, snapshot_path)
+except OSError:
+    pass
+PYEOF
+    "$MLX_PYTHON" "$pyscript" "$state_file" "$snapshot_file" 2>/dev/null || true
+    rm -f "$pyscript"
+}
+
+restore_opencode_model_state() {
+    local state_file="$1"
+    local snapshot_file="$2"
+    local pyscript
+    pyscript="$(mktemp)"
+    cat <<'PYEOF' > "$pyscript"
+import json
+import os
+import sys
+
+state_path, snapshot_path = sys.argv[1], sys.argv[2]
+
+try:
+    with open(state_path) as f:
+        current = json.load(f)
+except (FileNotFoundError, json.JSONDecodeError, OSError):
+    sys.exit(0)
+
+if not isinstance(current, dict):
+    sys.exit(0)
+
+recent = current.get("recent")
+if not isinstance(recent, list) or not recent:
+    sys.exit(0)
+
+first = recent[0]
+if not (isinstance(first, dict) and first.get("providerID") == "mlx-direct"):
+    # User switched to another provider/model in the OpenCode TUI during the session;
+    # keep their selection rather than reverting to the pre-BushPilot snapshot.
+    sys.exit(0)
+
+snapshot = None
+if snapshot_path and os.path.isfile(snapshot_path):
+    try:
+        with open(snapshot_path) as f:
+            snapshot = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        snapshot = None
+
+snap_recent = snapshot.get("recent") if isinstance(snapshot, dict) else None
+snap_first = snap_recent[0] if isinstance(snap_recent, list) and snap_recent else None
+if (
+    isinstance(snap_recent, list)
+    and snap_recent
+    and not (isinstance(snap_first, dict) and snap_first.get("providerID") == "mlx-direct")
+):
+    current["recent"] = snap_recent
+else:
+    # No usable non-mlx-direct snapshot (e.g., model.json was created by this session
+    # or the prior backup already had mlx-direct at [0]); drop leading mlx-direct
+    # entries so OpenCode doesn't stay stuck on the local server when closed.
+    non_mlx = [
+        item for item in recent
+        if not (isinstance(item, dict) and item.get("providerID") == "mlx-direct")
+    ]
+    current["recent"] = non_mlx
+
+try:
+    tmp_path = f"{state_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w") as f:
+        json.dump(current, f)
+    os.replace(tmp_path, state_path)
+except OSError:
+    pass
+PYEOF
+    "$MLX_PYTHON" "$pyscript" "$state_file" "$snapshot_file" 2>/dev/null || true
+    rm -f "$pyscript" "$snapshot_file"
+}
+
 launch_opencode() {
     local base_url="http://$MLX_HOST:$MLX_PORT/v1"
 
     if opencode_cli_is_v2; then
+        OPENCODE_MODEL_STATE_FILE="$HOME/.local/state/opencode/model.json"
+        OPENCODE_MODEL_STATE_SNAPSHOT="$BUSHPILOT_HOME/state/opencode-model-state-backup.json"
+        snapshot_opencode_model_state "$OPENCODE_MODEL_STATE_FILE" "$OPENCODE_MODEL_STATE_SNAPSHOT"
+
+        local rc=0
+        trap 'restore_opencode_model_state "$OPENCODE_MODEL_STATE_FILE" "$OPENCODE_MODEL_STATE_SNAPSHOT"' EXIT INT TERM HUP
         register_opencode_model_v2 "$base_url"
         log_success "Launching OpenCode against mlx-direct/$MLX_MODEL (context: ${CONTEXT_WINDOW} tokens)"
         # In OpenCode v2, bare `opencode` takes no --model flag (reads recent[0] from
@@ -1698,11 +1823,16 @@ launch_opencode() {
                 esac
             done
             if (( ! has_model_flag )); then
-                exec opencode "$subcmd" --model "mlx-direct/$MLX_MODEL" "$@"
+                opencode "$subcmd" --model "mlx-direct/$MLX_MODEL" "$@" || rc=$?
+            else
+                opencode "$subcmd" "$@" || rc=$?
             fi
-            exec opencode "$subcmd" "$@"
+        else
+            opencode "$@" || rc=$?
         fi
-        exec opencode "$@"
+        trap - EXIT INT TERM HUP
+        restore_opencode_model_state "$OPENCODE_MODEL_STATE_FILE" "$OPENCODE_MODEL_STATE_SNAPSHOT"
+        exit "$rc"
     fi
 
     register_opencode_model "$base_url"
